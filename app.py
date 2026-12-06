@@ -1,6 +1,6 @@
 """baixa-video: app local para baixar vídeos do YouTube, Instagram e TikTok.
 
-Uso: python app.py [--port 8000] [--no-browser]
+Uso: python app.py [--port N] [--no-browser]
 
 Só usa a biblioteca padrão (http.server) + yt-dlp como biblioteca.
 """
@@ -11,6 +11,7 @@ import mimetypes
 import os
 import re
 import shutil
+import sys
 import threading
 import unicodedata
 import uuid
@@ -50,8 +51,21 @@ def download_dir() -> Path:
     return path.resolve()
 
 
+def ffmpeg_location() -> str | None:
+    """Caminho do ffmpeg embutido (imageio-ffmpeg) se não houver um no PATH; senão None."""
+    if shutil.which("ffmpeg"):
+        return None
+    try:
+        import imageio_ffmpeg
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:  # noqa: BLE001 - pacote ausente ou binário indisponível: sem ffmpeg
+        return None
+    return exe if exe and Path(exe).is_file() else None
+
+
 def has_ffmpeg() -> bool:
-    return shutil.which("ffmpeg") is not None
+    return shutil.which("ffmpeg") is not None or ffmpeg_location() is not None
 
 
 # --------------------------------------------------------------------------- validação
@@ -149,6 +163,9 @@ def build_ydl_opts(fmt: str, outtmpl: str, hook) -> dict:
         "progress_hooks": [hook],
         "restrictfilenames": False,
     }
+    ffmpeg = ffmpeg_location()
+    if ffmpeg:
+        opts["ffmpeg_location"] = ffmpeg
     if fmt == "mp3":
         opts["format"] = "bestaudio/best"
         opts["postprocessors"] = [
@@ -370,16 +387,47 @@ def make_server(port: int = 8000) -> ThreadingHTTPServer:
     return server
 
 
+PORT_DEFAULT = 8000
+PORT_TRIES = 11  # 8000..8010
+
+
+def bind_server(port: int | None) -> ThreadingHTTPServer:
+    """Com porta explícita, usa só ela; sem porta, tenta 8000..8010 até achar uma livre."""
+    if port is not None:
+        return make_server(port)
+    for candidate in range(PORT_DEFAULT, PORT_DEFAULT + PORT_TRIES):
+        try:
+            return make_server(candidate)
+        except OSError:
+            continue
+    raise OSError("nenhuma porta livre entre 8000 e 8010")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Baixa vídeos do YouTube, Instagram e TikTok.")
-    parser.add_argument("--port", type=int, default=8000, help="porta (padrão: 8000)")
+    parser.add_argument(
+        "--port", type=int, default=None, help="porta (padrão: 8000, ou a próxima livre até 8010)"
+    )
     parser.add_argument("--no-browser", action="store_true", help="não abre o navegador")
     args = parser.parse_args()
+    sys.stdout.reconfigure(line_buffering=True)  # mensagens na hora
 
-    server = make_server(args.port)
+    try:
+        server = bind_server(args.port)
+    except OSError:
+        motivo = (
+            f"a porta {args.port} está ocupada ou indisponível; tente outra com --port"
+            if args.port is not None
+            else f"as portas {PORT_DEFAULT} a {PORT_DEFAULT + PORT_TRIES - 1} estão ocupadas"
+        )
+        raise SystemExit(f"Não foi possível iniciar o servidor: {motivo}.") from None
     url = f"http://127.0.0.1:{server.server_address[1]}"
-    print(f"baixa-video rodando em {url}  (Ctrl+C para sair)")
-    print(f"Downloads em: {download_dir()}")
+    print()
+    print("  baixa-video está rodando!")
+    print(f"  Abra no navegador: {url}")
+    print(f"  Arquivos salvos em: {download_dir()}")
+    print("  Para parar: feche esta janela (ou Ctrl+C).")
+    print()
     if not has_ffmpeg():
         print("Aviso: ffmpeg não encontrado — MP3 indisponível e MP4 em qualidade reduzida.")
     if not args.no_browser:
