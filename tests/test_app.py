@@ -357,3 +357,101 @@ def test_config_reports_ffmpeg(base_url, monkeypatch):
     monkeypatch.setattr(app, "has_ffmpeg", lambda: False)
     _, body, _ = request(base_url, "/api/config")
     assert json.loads(body) == {"ffmpeg": False}
+
+
+# --------------------------------------------------------------------------- ffmpeg embutido
+
+
+def _fake_imageio(monkeypatch, exe):
+    import sys
+    import types
+
+    mod = types.ModuleType("imageio_ffmpeg")
+    mod.get_ffmpeg_exe = exe if callable(exe) else (lambda: exe)
+    monkeypatch.setitem(sys.modules, "imageio_ffmpeg", mod)
+
+
+def test_ffmpeg_in_path_takes_precedence(monkeypatch):
+    monkeypatch.setattr(app.shutil, "which", lambda name: "/usr/bin/ffmpeg")
+    _fake_imageio(monkeypatch, lambda: pytest.fail("não deveria consultar o imageio-ffmpeg"))
+    assert app.ffmpeg_location() is None
+    assert app.has_ffmpeg()
+
+
+def test_ffmpeg_falls_back_to_imageio(monkeypatch, tmp_path):
+    exe = tmp_path / "ffmpeg-embutido"
+    exe.write_bytes(b"")
+    monkeypatch.setattr(app.shutil, "which", lambda name: None)
+    _fake_imageio(monkeypatch, str(exe))
+    assert app.ffmpeg_location() == str(exe)
+    assert app.has_ffmpeg()
+
+
+@pytest.mark.parametrize("broken", ["missing_file", "raises", "not_installed"])
+def test_ffmpeg_unavailable_keeps_fallback(monkeypatch, tmp_path, broken):
+    import sys
+
+    monkeypatch.setattr(app.shutil, "which", lambda name: None)
+    if broken == "missing_file":
+        _fake_imageio(monkeypatch, str(tmp_path / "nao-existe"))
+    elif broken == "raises":
+
+        def boom():
+            raise RuntimeError("sem binário")
+
+        _fake_imageio(monkeypatch, boom)
+    else:
+        monkeypatch.setitem(sys.modules, "imageio_ffmpeg", None)  # import falha
+    assert app.ffmpeg_location() is None
+    assert not app.has_ffmpeg()
+    opts = app.build_ydl_opts("mp4", "x.%(ext)s", lambda d: None)
+    assert opts["format"] == "b[ext=mp4]/b"
+    assert "ffmpeg_location" not in opts
+
+
+def test_embedded_ffmpeg_is_passed_to_ytdlp(monkeypatch):
+    monkeypatch.setattr(app, "ffmpeg_location", lambda: "/x/ffmpeg-embutido")
+    for fmt in ("mp4", "mp3"):
+        opts = app.build_ydl_opts(fmt, "x.%(ext)s", lambda d: None)
+        assert opts["ffmpeg_location"] == "/x/ffmpeg-embutido"
+    assert app.build_ydl_opts("mp4", "x", lambda d: None)["merge_output_format"] == "mp4"
+
+
+# --------------------------------------------------------------------------- porta
+
+
+def test_bind_server_explicit_port_does_not_fall_back():
+    first = app.make_server(0)
+    try:
+        busy = first.server_address[1]
+        with pytest.raises(OSError):
+            app.bind_server(busy)
+    finally:
+        first.server_close()
+
+
+def test_bind_server_tries_next_ports(monkeypatch):
+    tried = []
+
+    def fake_make(port=8000):
+        tried.append(port)
+        if port < 8003:
+            raise OSError("ocupada")
+        return port
+
+    monkeypatch.setattr(app, "make_server", fake_make)
+    assert app.bind_server(None) == 8003
+    assert tried == [8000, 8001, 8002, 8003]
+
+
+def test_bind_server_gives_up_after_8010(monkeypatch):
+    tried = []
+
+    def fake_make(port=8000):
+        tried.append(port)
+        raise OSError("ocupada")
+
+    monkeypatch.setattr(app, "make_server", fake_make)
+    with pytest.raises(OSError):
+        app.bind_server(None)
+    assert tried == list(range(8000, 8011))
